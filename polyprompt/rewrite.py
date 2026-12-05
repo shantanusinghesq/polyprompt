@@ -145,25 +145,45 @@ _STOPWORDS = frozenset(
 )
 
 
-def _compress(text: str, seed: list[str], keep: int = 30) -> str:
-    """Deterministic keyword compression: drop stopwords, dedupe, cap length.
+def _keep_token(raw: str) -> bool:
+    """Short tokens are noise unless they are acronyms (AI, ML, EU)."""
+    return raw.lower() not in _STOPWORDS and (len(raw) >= 3 or raw.isupper())
 
-    `seed` terms are pre-marked as seen so an entity prefix is not repeated.
+
+def _compress(text: str, seed: list[str], keep: int = 30) -> str:
+    """Deterministic keyword compression that preserves multi-word terms.
+
+    Stopwords and punctuation split the text into runs ("context rot",
+    "attention budget"). A run is kept whole when it adds at least one unseen
+    word and dropped when every word is already present, so a repeated head
+    noun cannot strip a term down to its modifier ("context rot" -> "rot").
+    `seed` terms (canonical entities, already in the lead) are removed from
+    runs rather than repeated. The cap counts words, not runs.
     """
-    seen = {
+    seeded = {
         word.lower()
         for item in seed
         for word in re.findall(r"[A-Za-z][A-Za-z0-9\-']+", item)
     }
-    out: list[str] = []
-    for raw in re.findall(r"[A-Za-z][A-Za-z0-9\-']+", text):
-        word = raw.lower()
-        if word in _STOPWORDS or len(word) < 3 or word in seen:
+    runs: list[list[str]] = [[]]
+    for raw in re.findall(r"[A-Za-z][A-Za-z0-9\-']*|[^\sA-Za-z]", text):
+        if not raw[0].isalpha() or not _keep_token(raw):
+            if runs[-1]:
+                runs.append([])
             continue
-        seen.add(word)
-        out.append(raw)
-        if len(out) >= keep:
-            break
+        runs[-1].append(raw)
+
+    seen: set[str] = set(seeded)
+    out: list[str] = []
+    for run in runs:
+        words = [w for w in run if w.lower() not in seeded]
+        if not words or all(w.lower() in seen for w in words):
+            continue
+        for word in words:
+            if len(out) >= keep:
+                return " ".join(out)
+            out.append(word)
+            seen.add(word.lower())
     return " ".join(out)
 
 
@@ -174,18 +194,43 @@ def _clip(text: str, limit: int = 260) -> str:
     return flat[:limit].rsplit(" ", 1)[0].rstrip(",.;:") + "..."
 
 
-def _split_ask_vs_premise(core: str) -> tuple[list[str], list[str]]:
-    """Separate the questions from the declarative framing.
+_IMPERATIVES = frozenset(
+    """state assess evaluate explain describe summarize summarise determine report
+    include give provide rank flag note cite establish verify show indicate
+    classify rate score separate distinguish keep use return format mark label
+    tag quote answer""".split()
+)
+_LEAD_IN_RE = re.compile(r"^(?:for (?:each|every|all)\b[^,]*,|then,|also,|finally,)\s*", re.I)
 
-    Sentences carrying an ask-marker build the retrieval lead; declaratives are
-    demoted to a claim-to-verify line. If nothing parses as an ask, fall back to
-    the whole prompt as the lead and demote nothing.
+
+def _is_directive(sentence: str) -> bool:
+    """True for an instruction about the answer ("For each X, state whether ...").
+
+    Directives are neither asks (they carry no retrieval terms worth embedding)
+    nor premises (they assert nothing), so they must not be framed as a claim.
+    """
+    body = _LEAD_IN_RE.sub("", sentence.strip())
+    first = re.match(r"[A-Za-z]+", body)
+    return bool(first) and first.group(0).lower() in _IMPERATIVES
+
+
+def _split_ask_vs_premise(core: str) -> tuple[list[str], list[str], list[str]]:
+    """Separate questions, answer directives and declarative framing.
+
+    Sentences carrying an ask-marker build the retrieval lead; imperative
+    directives are carried through verbatim as answer instructions; the
+    remaining declaratives are demoted to a claim-to-verify line. If nothing
+    parses as an ask, fall back to the whole prompt as the lead and demote
+    nothing.
     """
     sentences = [s.strip() for s in _SENT_RE.split(core) if s.strip()]
     ask = [s for s in sentences if _is_ask(s)]
     if not ask:
-        return sentences, []
-    return ask, [s for s in sentences if not _is_ask(s)]
+        return sentences, [], []
+    rest = [s for s in sentences if not _is_ask(s)]
+    directive = [s for s in rest if _is_directive(s)]
+    premise = [s for s in rest if not _is_directive(s)]
+    return ask, directive, premise
 
 
 def _site_operators(ir: PromptIR, profile: PlatformProfile) -> str:
@@ -208,7 +253,7 @@ def _render_concise_query(ir: PromptIR, profile: PlatformProfile) -> tuple[str, 
     """
     tactics = ["concise-query", "source-filter-operators", "source-preference",
                "citation-demand"]
-    ask, premise = _split_ask_vs_premise(ir.intent)
+    ask, directive, premise = _split_ask_vs_premise(ir.intent)
 
     operators: list[str] = []
     match = _YEAR_RE.search(ir.recency_window or "")
@@ -240,9 +285,14 @@ def _render_concise_query(ir: PromptIR, profile: PlatformProfile) -> tuple[str, 
         tactics.append("premise-demotion")
         blocks.append("Claim to verify, do not assume true: " + _clip(" ".join(premise)))
 
+    if directive:
+        blocks.append("Answer: " + " ".join(directive))
+
     if ir.constraints:
+        # never clipped: a clarification cut mid-sentence can invert its
+        # meaning ("do not let vendor claims stand as evidence for their...")
         tactics.append("disambiguation")
-        blocks.append("Constraint: " + _clip(ir.constraints[0]))
+        blocks.append("Constraint: " + " ".join(ir.constraints[0].split()))
 
     if len(ir.entities) > 1:
         tactics.append("decomposition")
