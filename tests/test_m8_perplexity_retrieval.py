@@ -203,3 +203,78 @@ class TestAskDetection:
         result = rewrite(ir, load_profile("perplexity"))
         assert "Claim to verify" in result.prompt
         assert "in which third parties" not in result.prompt.splitlines()[0]
+
+
+# Regression prompt from a live run: an answer directive was demoted as a
+# "claim to verify", a long clarification was cut mid-sentence, and word-level
+# dedupe stripped "context rot" to "rot".
+CE_PROMPT = (
+    "what context engineering practices have been published by the frontier labs, "
+    "hyperscalers, and on arxiv, on topics as effective context engineering for AI "
+    "agents, context rot, attention budget, compaction, note-taking, sub-agents. "
+    "For each practice, state whether independent or arXiv evidence supports, "
+    "contradicts, or is silent on the vendor's claim."
+)
+CE_CLARIFY = (
+    "Frontier labs = Anthropic, OpenAI, Google DeepMind, Meta; hyperscalers = Google "
+    "Cloud, AWS, Microsoft Azure. Keep vendor publications, independent benchmarks, "
+    "and arXiv papers as separate source classes; do not let vendor claims stand as "
+    "evidence for their own effectiveness."
+)
+
+
+class TestAnswerDirectives:
+    def test_directive_is_not_demoted_as_a_claim(self):
+        _, result = _perplexity(CE_PROMPT)
+        assert "Claim to verify" not in result.prompt
+        assert "premise-demotion" not in result.tactics
+
+    def test_directive_is_carried_verbatim(self):
+        _, result = _perplexity(CE_PROMPT)
+        assert "Answer: For each practice, state whether" in result.prompt
+
+    def test_directive_does_not_enter_the_lead(self):
+        _, result = _perplexity(CE_PROMPT)
+        assert "contradicts" not in result.prompt.splitlines()[0]
+
+    def test_directive_detection(self):
+        from polyprompt.rewrite import _is_directive
+
+        assert _is_directive("For each practice, state whether it holds.")
+        assert _is_directive("Cite the primary document.")
+        assert not _is_directive("Vendors reported large gains.")
+
+    def test_premise_still_demoted_alongside_a_directive(self):
+        ir = normalize(
+            "Agents escaped their sandboxes. What was the root cause? "
+            "Cite the primary document."
+        )
+        result = rewrite(ir, load_profile("perplexity"))
+        assert "Claim to verify, do not assume true: Agents escaped" in result.prompt
+        assert "Answer: Cite the primary document" in result.prompt
+
+
+class TestConstraintNotTruncated:
+    def test_long_clarification_survives_whole(self):
+        _, result = _perplexity(CE_PROMPT, clarifications=CE_CLARIFY)
+        assert "evidence for their own effectiveness" in result.prompt
+        assert "their..." not in result.prompt
+
+
+class TestCompoundTermsPreserved:
+    def test_terms_keep_their_head_noun(self):
+        _, result = _perplexity(CE_PROMPT)
+        lead = result.prompt.splitlines()[0]
+        for term in ("context rot", "attention budget", "context engineering",
+                     "AI agents", "note-taking", "sub-agents"):
+            assert term in lead, term
+
+    def test_fully_repeated_run_is_dropped(self):
+        from polyprompt.rewrite import _compress
+
+        assert _compress("context rot and context rot", seed=[]) == "context rot"
+
+    def test_seed_entities_are_not_repeated(self):
+        from polyprompt.rewrite import _compress
+
+        assert _compress("OpenAI agent sandboxing", seed=["OpenAI"]) == "agent sandboxing"
