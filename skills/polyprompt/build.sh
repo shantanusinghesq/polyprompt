@@ -28,4 +28,4 @@ cp "$SKILL_DIR/SKILL.md" "$BUILD_DIR/SKILL.md"
 rm -rf "$BUILD_DIR"
 
 echo "Built $SKILL_DIR/polyprompt-skill.zip"
-echo "Upload at claude.ai -> Settings -> Capabilities -> Skills -> Add -> Upload a skill"
+echo "Upload at claude.ai -> Customize -> Skills -> + -> Create skill -> Upload a skill"
